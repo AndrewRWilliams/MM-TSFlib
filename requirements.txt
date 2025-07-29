@@ -1,0 +1,17 @@
+arch
+einops
+gensim
+matplotlib
+nltk
+numpy
+pandas
+patoolib
+reformer_pytorch
+scikit_learn
+scipy
+sktime
+statsmodels
+sympy
+torch
+tqdm
+transformers
