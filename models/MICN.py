@@ -114,19 +114,27 @@ class Model(nn.Module):
         """
         super(Model, self).__init__()
 
+        if configs.seq_len + configs.pred_len <= 16:
+            conv_kernel = [2, 4]
+
+        context_len = configs.seq_len
+        if configs.task_name in {"long_term_forecast", "short_term_forecast"}:
+            context_len = configs.label_len + configs.pred_len
+
         decomp_kernel = []  # kernel of decomposition operation
         isometric_kernel = []  # kernel of isometric convolution
         for ii in conv_kernel:
             if ii % 2 == 0:  # the kernel of decomposition operation must be odd
                 decomp_kernel.append(ii + 1)
-                isometric_kernel.append((configs.seq_len + configs.pred_len + ii) // ii)
+                isometric_kernel.append((context_len + ii) // ii)
             else:
                 decomp_kernel.append(ii)
-                isometric_kernel.append((configs.seq_len + configs.pred_len + ii - 1) // ii)
+                isometric_kernel.append((context_len + ii - 1) // ii)
 
         self.task_name = configs.task_name
         self.pred_len = configs.pred_len
         self.seq_len = configs.seq_len
+        self.label_len = configs.label_len
 
         # Multiple Series decomposition block from FEDformer
         self.decomp_multi = series_decomp_multi(decomp_kernel)
@@ -161,8 +169,12 @@ class Model(nn.Module):
         trend = self.regression(trend.permute(0, 2, 1)).permute(0, 2, 1)
 
         # embedding
-        zeros = torch.zeros([x_dec.shape[0], self.pred_len, x_dec.shape[2]], device=x_enc.device)
-        seasonal_init_dec = torch.cat([seasonal_init_enc[:, -self.seq_len:, :], zeros], dim=1)
+        zeros = torch.zeros(
+            [x_dec.shape[0], self.pred_len, x_dec.shape[2]], device=x_enc.device
+        )
+        seasonal_init_dec = torch.cat(
+            [seasonal_init_enc[:, -self.label_len:, :], zeros], dim=1
+        )
         dec_out = self.dec_embedding(seasonal_init_dec, x_mark_dec)
         dec_out = self.conv_trans(dec_out)
         dec_out = dec_out[:, -self.pred_len:, :] + trend[:, -self.pred_len:, :]

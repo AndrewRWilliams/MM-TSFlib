@@ -24,11 +24,22 @@ import os
 import time
 import warnings
 import numpy as np
+from pathlib import Path
+import hashlib
 from utils.dtw_metric import dtw, accelerated_dtw
 from utils.augmentation import run_augmentation, run_augmentation_single
 import pandas as pd
 from datetime import datetime
 import re
+
+import debugpy
+
+import json
+
+# if not debugpy.is_client_connected():
+#     print("Waiting for debugger attach...")
+#     debugpy.listen(("localhost", 5679))
+#     debugpy.wait_for_client()
 
 
 def norm(input_emb):
@@ -38,6 +49,16 @@ def norm(input_emb):
     )
 
     return input_emb
+
+
+def build_window_log_file(log_dir, data_path_last, pred_len, setting):
+    filename = f"{data_path_last}_predLen_{pred_len}_{setting}.jsonl"
+    if len(filename) > 220:
+        setting_hash = hashlib.sha1(setting.encode("utf-8")).hexdigest()[:12]
+        filename = (
+            f"{data_path_last}_predLen_{pred_len}_{setting[:96]}_{setting_hash}.jsonl"
+        )
+    return os.path.join(log_dir, filename)
 
 
 class MLP(nn.Module):
@@ -75,6 +96,15 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         self.pool_type = configs.pool_type
         self.use_fullmodel = configs.use_fullmodel
         self.hug_token = configs.huggingface_token
+        if self.args.model in {"DualChronos", "Chronos"}:
+            self.Doc2Vec = False
+            self.mlp = nn.Identity().to(self.device)
+            self.mlp_proj = nn.Identity().to(self.device)
+            self.llm_model = None
+            self.tokenizer = None
+            self.learning_rate2 = 1e-2
+            self.learning_rate3 = 1e-3
+            return
         mlp_sizes = [self.d_llm, int(self.d_llm / 8), self.text_embedding_dim]
         self.Doc2Vec = False
         if mlp_sizes is not None:
@@ -455,9 +485,15 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         self.mlp.eval()
         self.mlp_proj.eval()
         with torch.no_grad():
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark, index) in enumerate(
-                vali_loader
-            ):
+            for i, (
+                batch_x,
+                batch_y,
+                batch_x_mark,
+                batch_y_mark,
+                batch_x_timestamps,
+                batch_y_timestamps,
+                index,
+            ) in enumerate(vali_loader):
                 batch_x = batch_x.float().to(self.device)
                 batch_y = batch_y.float()
                 batch_x_mark = batch_x_mark.float().to(self.device)
@@ -565,6 +601,54 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 ) * outputs + self.prompt_weight * prompt_y
 
                 batch_y = batch_y[:, -self.args.pred_len :, f_dim:].to(self.device)
+                batch_y_timestamps = batch_y_timestamps[:, -self.args.pred_len :].to(
+                    self.device
+                )
+
+                if not getattr(self.args, "disable_val_window_logging", False):
+                    log_data = []
+                    batch_x_np = batch_x.detach().cpu().numpy()
+                    batch_y_np = batch_y
+                    batch_x_timestamps_np = batch_x_timestamps.detach().cpu().numpy()
+                    batch_y_timestamps_np = batch_y_timestamps.detach().cpu().numpy()
+                    batch_x_mark_np = batch_x_mark.detach().cpu().numpy()
+                    batch_y_mark_np = batch_y_mark.detach().cpu().numpy()
+
+                    for j in range(batch_x_np.shape[0]):
+                        entry = {
+                            "batch_x": batch_x_np[j].tolist(),
+                            "batch_y": batch_y_np[j].tolist(),
+                            "batch_x_timestamps_datetime64_ns": batch_x_timestamps_np[
+                                j
+                            ].tolist(),
+                            "batch_x_timestamps_datetime64_ns": batch_y_timestamps_np[
+                                j
+                            ].tolist(),
+                            "batch_x_mark": batch_x_mark_np[j].tolist(),
+                            "batch_y_mark": batch_y_mark_np[j].tolist(),
+                            "batch_text": (
+                                batch_text[j]
+                                if isinstance(batch_text[j], str)
+                                else str(batch_text[j])
+                            ),
+                        }
+                        log_data.append(entry)
+
+                    data_path_last = (
+                        os.path.basename(self.args.data_path)
+                        .lower()
+                        .removesuffix(".csv")
+                    )
+                    out_dir = "logged_data_valid"
+                    os.makedirs(out_dir, exist_ok=True)
+                    log_file = os.path.join(
+                        out_dir,
+                        f"{data_path_last}_predLen_{self.args.pred_len}_batch_{i}_valid.jsonl",
+                    )
+                    with open(log_file, "w") as f_jsonl:
+                        for entry in log_data:
+                            f_jsonl.write(json.dumps(entry) + "\n")
+                    print(f"saved valid data to {log_file}")
 
                 pred = outputs.detach().cpu()
                 true = batch_y.detach().cpu()
@@ -579,6 +663,12 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         return total_loss
 
     def train(self, setting):
+        if self.args.model in {"DualChronos", "Chronos"}:
+            raise NotImplementedError(
+                f"{self.args.model} integration is inference-only for now. "
+                "Run with `--is_training 0`."
+            )
+
         train_data, train_loader = self._get_data(flag="train")
         vali_data, vali_loader = self._get_data(flag="val")
         test_data, test_loader = self._get_data(flag="test")
@@ -600,6 +690,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if self.args.use_amp:
             scaler = torch.cuda.amp.GradScaler()
 
+        best_val_loss = float("inf")
+        full_checkpoint_path = os.path.join(path, "checkpoint_full.pth")
+
         for epoch in range(self.args.train_epochs):
             iter_count = 0
             train_loss = []
@@ -608,9 +701,15 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             self.mlp.train()
             self.mlp_proj.train()
             epoch_time = time.time()
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark, index) in enumerate(
-                train_loader
-            ):
+            for i, (
+                batch_x,
+                batch_y,
+                batch_x_mark,
+                batch_y_mark,
+                batch_x_timestamps,
+                batch_y_timestamps,
+                index,
+            ) in enumerate(train_loader):
                 iter_count += 1
                 model_optim.zero_grad()
                 model_optim_mlp.zero_grad()
@@ -729,6 +828,55 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 ) * outputs + self.prompt_weight * prompt_y
 
                 batch_y = batch_y[:, -self.args.pred_len :, f_dim:].to(self.device)
+                batch_y_timestamps = batch_y_timestamps[:, -self.args.pred_len :].to(
+                    self.device
+                )
+
+                if not getattr(self.args, "disable_train_window_logging", False):
+                    log_data = []
+                    batch_x_np = batch_x.detach().cpu().numpy()
+                    batch_y_np = batch_y
+                    batch_x_mark_np = batch_x_mark.detach().cpu().numpy()
+                    batch_y_mark_np = batch_y_mark.detach().cpu().numpy()
+                    batch_timestamps_x_np = batch_x_timestamps.detach().cpu().numpy()
+                    batch_timestamps_y_np = batch_y_timestamps.detach().cpu().numpy()
+
+                    for j in range(batch_x_np.shape[0]):
+                        entry = {
+                            "batch_x": batch_x_np[j].tolist(),
+                            "batch_y": batch_y_np[j].tolist(),
+                            "batch_x_timestamps_datetime64_ns": batch_timestamps_x_np[
+                                j
+                            ].tolist(),
+                            "batch_y_timestamps_datetime64_ns": batch_timestamps_y_np[
+                                j
+                            ].tolist(),
+                            "batch_x_mark": batch_x_mark_np[j].tolist(),
+                            "batch_y_mark": batch_y_mark_np[j].tolist(),
+                            "batch_text": (
+                                batch_text[j]
+                                if isinstance(batch_text[j], str)
+                                else str(batch_text[j])
+                            ),
+                        }
+                        log_data.append(entry)
+
+                    data_path_last = (
+                        os.path.basename(self.args.data_path)
+                        .lower()
+                        .removesuffix(".csv")
+                    )
+                    out_dir = "logged_data_train"
+                    os.makedirs(out_dir, exist_ok=True)
+                    log_file = os.path.join(
+                        out_dir,
+                        f"{data_path_last}_predLen_{self.args.pred_len}_batch_{i}_train.jsonl",
+                    )
+                    with open(log_file, "w") as f_jsonl:
+                        for entry in log_data:
+                            f_jsonl.write(json.dumps(entry) + "\n")
+                    print(f"saved train data to {log_file}")
+
                 loss = criterion(outputs, batch_y)
                 train_loss.append(loss.item())
 
@@ -770,6 +918,19 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     epoch + 1, train_steps, train_loss, vali_loss, test_loss
                 )
             )
+            if vali_loss < best_val_loss:
+                best_val_loss = vali_loss
+                torch.save(
+                    {
+                        "model": self.model.state_dict(),
+                        "mlp": self.mlp.state_dict(),
+                        "mlp_proj": self.mlp_proj.state_dict(),
+                        "epoch": epoch + 1,
+                        "vali_loss": float(vali_loss),
+                        "test_loss": float(test_loss),
+                    },
+                    full_checkpoint_path,
+                )
             early_stopping(vali_loss, self.model, path)
             if early_stopping.early_stop:
                 print("Early stopping")
@@ -777,18 +938,211 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
             # adjust_learning_rate(model_optim, epoch + 1, self.args)
 
-        best_model_path = path + "/" + "checkpoint.pth"
-        self.model.load_state_dict(torch.load(best_model_path))
+        if os.path.exists(full_checkpoint_path):
+            best_state = torch.load(full_checkpoint_path, map_location=self.device)
+            self.model.load_state_dict(best_state["model"])
+            self.mlp.load_state_dict(best_state["mlp"])
+            self.mlp_proj.load_state_dict(best_state["mlp_proj"])
+        else:
+            best_model_path = path + "/" + "checkpoint.pth"
+            self.model.load_state_dict(torch.load(best_model_path, map_location=self.device))
 
         return self.model
 
-    def test(self, setting, test=0):
+    def _test_foundation_model(self, setting):
         test_data, test_loader = self._get_data(flag="test")
-        if test:
-            print("loading model")
-            self.model.load_state_dict(
-                torch.load(os.path.join("./checkpoints/" + setting, "checkpoint.pth"))
+
+        preds = []
+        trues = []
+        save_samples = bool(
+            getattr(self.args, f"{self.args.model.lower()}_save_samples", False)
+        )
+        sample_preds = [] if save_samples else None
+        folder_path = "./test_results/" + setting + "/"
+        if not os.path.exists(folder_path):
+            os.makedirs(folder_path)
+        data_path_last = os.path.basename(self.args.data_path).lower().removesuffix(
+            ".csv"
+        )
+        log_file = None
+        if not getattr(self.args, "disable_test_window_logging", False):
+            log_dir = os.path.join("logged_data_test", self.args.model.lower())
+            os.makedirs(log_dir, exist_ok=True)
+            log_file = build_window_log_file(
+                log_dir, data_path_last, self.args.pred_len, setting
             )
+            with open(log_file, "w") as _:
+                pass
+
+        self.model.eval()
+        model = self.model.module if isinstance(self.model, nn.DataParallel) else self.model
+        with torch.no_grad():
+            for i, (
+                batch_x,
+                batch_y,
+                batch_x_mark,
+                batch_y_mark,
+                batch_x_timestamps,
+                batch_y_timestamps,
+                index,
+            ) in enumerate(test_loader):
+                batch_x = batch_x.float()
+                batch_y = batch_y.float()
+                batch_text = test_data.get_text(index)
+
+                pred, pred_samples = model.predict_batch(
+                    batch_x=batch_x,
+                    batch_text=batch_text,
+                    batch_x_timestamps=batch_x_timestamps,
+                    batch_y_timestamps=batch_y_timestamps[:, -self.args.pred_len :],
+                )
+                batch_y = batch_y[:, -self.args.pred_len :, :].detach().cpu().numpy()
+                batch_y_timestamps = batch_y_timestamps[:, -self.args.pred_len :]
+
+                if test_data.scale and self.args.inverse:
+                    shape = pred.shape
+                    pred = test_data.inverse_transform(pred.squeeze(0)).reshape(
+                        shape
+                    )
+                    batch_y = test_data.inverse_transform(batch_y.squeeze(0)).reshape(
+                        shape
+                    )
+
+                true = batch_y
+
+                if log_file is not None:
+                    log_data = []
+                    batch_x_np = batch_x.detach().cpu().numpy()
+                    batch_x_mark_np = batch_x_mark.detach().cpu().numpy()
+                    batch_y_mark_np = batch_y_mark.detach().cpu().numpy()
+                    batch_x_timestamps_np = batch_x_timestamps.detach().cpu().numpy()
+                    batch_y_timestamps_np = batch_y_timestamps.detach().cpu().numpy()
+                    if isinstance(index, torch.Tensor):
+                        index_np = index.detach().cpu().numpy()
+                    else:
+                        index_np = np.asarray(index)
+
+                    for j in range(batch_x_np.shape[0]):
+                        entry = {
+                            "setting": setting,
+                            "model": self.args.model,
+                            "batch_idx": i,
+                            "window_idx": int(index_np[j]),
+                            "batch_x": batch_x_np[j].tolist(),
+                            "batch_y": true[j].tolist(),
+                            "forecast": pred[j].tolist(),
+                            "batch_x_timestamps_datetime64_ns": batch_x_timestamps_np[
+                                j
+                            ].tolist(),
+                            "batch_y_timestamps_datetime64_ns": batch_y_timestamps_np[
+                                j
+                            ].tolist(),
+                            "batch_x_mark": batch_x_mark_np[j].tolist(),
+                            "batch_y_mark": batch_y_mark_np[j].tolist(),
+                            "batch_text": (
+                                batch_text[j]
+                                if isinstance(batch_text[j], str)
+                                else str(batch_text[j])
+                            ),
+                        }
+                        log_data.append(entry)
+
+                    with open(log_file, "a") as f_jsonl:
+                        for entry in log_data:
+                            f_jsonl.write(json.dumps(entry) + "\n")
+
+                preds.append(pred)
+                trues.append(true)
+                if sample_preds is not None:
+                    sample_preds.append(pred_samples)
+                if i % 20 == 0:
+                    input = batch_x.detach().cpu().numpy()
+                    if test_data.scale and self.args.inverse:
+                        shape = input.shape
+                        input = test_data.inverse_transform(input.squeeze(0)).reshape(
+                            shape
+                        )
+                    gt = np.concatenate((input[0, :, -1], true[0, :, -1]), axis=0)
+                    pd = np.concatenate((input[0, :, -1], pred[0, :, -1]), axis=0)
+                    visual(gt, pd, os.path.join(folder_path, str(i) + ".pdf"))
+
+        preds = np.concatenate(preds, axis=0) if preds else np.array([])
+        trues = np.concatenate(trues, axis=0) if trues else np.array([])
+        print("test shape:", preds.shape, trues.shape)
+        if preds.size == 0 or trues.size == 0:
+            raise RuntimeError(
+                "No test batches produced predictions. "
+                "This usually means the test DataLoader dropped the final partial batch "
+                "because `drop_last=True` while the test split is smaller than "
+                f"`batch_size={self.args.batch_size}`."
+            )
+        print("test shape:", preds.shape, trues.shape)
+
+        # result save
+        folder_path = "./results/" + setting + "/"
+        if not os.path.exists(folder_path):
+            os.makedirs(folder_path)
+
+        dtw = -999
+
+        mae, mse, rmse, mape, mspe = metric(preds, trues)
+        print("mse:{}, mae:{}, dtw:{}".format(mse, mae, dtw))
+        f = open(self.args.save_name, "a")
+        f.write(setting + "  \n")
+        f.write(
+            "mse:{}, mae:{}, rmse:{}, mape:{}, mspe:{}".format(
+                mse, mae, rmse, mape, mspe
+            )
+        )
+        f.write("\n")
+        f.write("\n")
+        f.close()
+
+        np.save(folder_path + "metrics.npy", np.array([mae, mse, rmse, mape, mspe]))
+        np.save(folder_path + "pred.npy", preds)
+        np.save(folder_path + "true.npy", trues)
+        if sample_preds is not None:
+            sample_preds = (
+                np.concatenate(sample_preds, axis=0) if sample_preds else np.array([])
+            )
+            np.save(folder_path + f"{self.args.model.lower()}_samples.npy", sample_preds)
+
+        metadata_fn = getattr(model, "export_metadata", None)
+        if callable(metadata_fn):
+            metadata = metadata_fn()
+            with open(folder_path + f"{self.args.model.lower()}_metadata.json", "w") as f_json:
+                json.dump(metadata, f_json, indent=2)
+        if log_file is not None:
+            print(f"saved test windows to {log_file}")
+
+        return mse
+
+    def test(self, setting, test=0):
+        if self.args.model in {"DualChronos", "Chronos"}:
+            return self._test_foundation_model(setting)
+
+        test_data, test_loader = self._get_data(flag="test")
+        if not self.args.is_training:
+            checkpoint_dir = (
+                Path(self.args.eval_checkpoint_path).expanduser()
+                if getattr(self.args, "eval_checkpoint_path", "")
+                else Path(self.args.checkpoints) / setting
+            )
+            full_checkpoint_path = checkpoint_dir / "full_checkpoint.pth"
+            best_model_path = checkpoint_dir / "checkpoint.pth"
+            if full_checkpoint_path.exists():
+                best_state = torch.load(full_checkpoint_path, map_location=self.device)
+                self.model.load_state_dict(best_state["model"])
+                self.mlp.load_state_dict(best_state["mlp"])
+                self.mlp_proj.load_state_dict(best_state["mlp_proj"])
+            elif best_model_path.exists():
+                self.model.load_state_dict(
+                    torch.load(best_model_path, map_location=self.device)
+                )
+            else:
+                raise FileNotFoundError(
+                    f"No checkpoint found for eval-only run at {checkpoint_dir}"
+                )
 
         preds = []
         trues = []
@@ -796,13 +1150,32 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if not os.path.exists(folder_path):
             os.makedirs(folder_path)
 
+        data_path_last = os.path.basename(self.args.data_path).lower().removesuffix(
+            ".csv"
+        )
+        log_file = None
+        if not getattr(self.args, "disable_test_window_logging", False):
+            log_dir = os.path.join("logged_data_test", self.args.model.lower())
+            os.makedirs(log_dir, exist_ok=True)
+            log_file = build_window_log_file(
+                log_dir, data_path_last, self.args.pred_len, setting
+            )
+            with open(log_file, "w") as _:
+                pass
+
         self.model.eval()
         self.mlp.eval()
         self.mlp_proj.eval()
         with torch.no_grad():
-            for i, (batch_x, batch_y, batch_x_mark, batch_y_mark, index) in enumerate(
-                test_loader
-            ):
+            for i, (
+                batch_x,
+                batch_y,
+                batch_x_mark,
+                batch_y_mark,
+                batch_x_timestamps,
+                batch_y_timestamps,
+                index,
+            ) in enumerate(test_loader):
                 batch_x = batch_x.float().to(self.device)
                 batch_y = batch_y.float().to(self.device)
                 # 0523
@@ -919,6 +1292,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     1 - self.prompt_weight
                 ) * outputs + self.prompt_weight * prompt_y
                 batch_y = batch_y[:, -self.args.pred_len :, :].to(self.device)
+                batch_y_timestamps = batch_y_timestamps[:, -self.args.pred_len :].to(
+                    self.device
+                )
                 outputs = outputs.detach().cpu().numpy()
                 batch_y = batch_y.detach().cpu().numpy()
                 if test_data.scale and self.args.inverse:
@@ -935,6 +1311,48 @@ class Exp_Long_Term_Forecast(Exp_Basic):
 
                 pred = outputs
                 true = batch_y
+
+                if log_file is not None:
+                    log_data = []
+                    batch_x_np = batch_x.detach().cpu().numpy()
+                    batch_y_np = batch_y
+                    batch_x_mark_np = batch_x_mark.detach().cpu().numpy()
+                    batch_y_mark_np = batch_y_mark.detach().cpu().numpy()
+                    batch_timestamps_x_np = batch_x_timestamps.detach().cpu().numpy()
+                    batch_timestamps_y_np = batch_y_timestamps.detach().cpu().numpy()
+                    if isinstance(index, torch.Tensor):
+                        index_np = index.detach().cpu().numpy()
+                    else:
+                        index_np = np.asarray(index)
+
+                    for j in range(batch_x_np.shape[0]):
+                        entry = {
+                            "setting": setting,
+                            "model": self.args.model,
+                            "batch_idx": i,
+                            "window_idx": int(index_np[j]),
+                            "batch_x": batch_x_np[j].tolist(),
+                            "batch_y": batch_y_np[j].tolist(),
+                            "forecast": pred[j].tolist(),
+                            "batch_x_timestamps_datetime64_ns": batch_timestamps_x_np[
+                                j
+                            ].tolist(),
+                            "batch_y_timestamps_datetime64_ns": batch_timestamps_y_np[
+                                j
+                            ].tolist(),
+                            "batch_x_mark": batch_x_mark_np[j].tolist(),
+                            "batch_y_mark": batch_y_mark_np[j].tolist(),
+                            "batch_text": (
+                                batch_text[j]
+                                if isinstance(batch_text[j], str)
+                                else str(batch_text[j])
+                            ),
+                        }
+                        log_data.append(entry)
+
+                    with open(log_file, "a") as f_jsonl:
+                        for entry in log_data:
+                            f_jsonl.write(json.dumps(entry) + "\n")
 
                 preds.append(pred)
                 trues.append(true)
@@ -981,5 +1399,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         np.save(folder_path + "metrics.npy", np.array([mae, mse, rmse, mape, mspe]))
         np.save(folder_path + "pred.npy", preds)
         np.save(folder_path + "true.npy", trues)
+        if log_file is not None:
+            print(f"saved test windows to {log_file}")
 
         return mse

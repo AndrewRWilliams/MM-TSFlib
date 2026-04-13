@@ -21,6 +21,10 @@ class Model(nn.Module):
 
         if self.task_name == 'short_term_forecast':
             window_size = [2,2]
+        elif configs.seq_len < 16:
+            # The default pyramid is too aggressive for the monthly TimeMMD tasks
+            # with seq_len=8.
+            window_size = [2, 2]
         self.encoder = Encoder(configs, window_size, inner_size)
 
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':

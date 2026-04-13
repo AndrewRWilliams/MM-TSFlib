@@ -152,6 +152,8 @@ class PastDecomposableMixing(nn.Module):
         )
 
     def forward(self, x_list):
+        if len(x_list) == 1:
+            return x_list
         length_list = []
         for x in x_list:
             _, T, _ = x.size()
@@ -284,7 +286,9 @@ class Model(nn.Module):
                                   padding_mode='circular',
                                   bias=False)
         else:
-            return x_enc, x_mark_enc
+            if x_mark_enc is None:
+                return [x_enc], None
+            return [x_enc], [x_mark_enc]
         # B,T,C -> B,C,T
         x_enc = x_enc.permute(0, 2, 1)
 
